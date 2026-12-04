@@ -47,21 +47,25 @@ const mid = (low + bounceHigh) / 2;
 
 const dailyDrift = Math.log(spot / DAILY_90D_START.close) / DAILY_90D_DAYS;
 const horizonDays = (Date.parse(TARGET_UTC) - Date.parse(SNAPSHOT_UTC)) / 86_400_000;
-const driftUsd = mid * (Math.exp(dailyDrift * horizonDays) - 1);
-const call = Math.round((mid + driftUsd) / 100) * 100;
+// Compute from the rounded figures the text prints, so a reader can redo the arithmetic exactly.
+const midShown = Math.round(mid / 100) * 100;                 // 52,900
+const driftShown = Math.round(dailyDrift * 10_000) / 10_000;  // -0.0047 /day
+const daysShown = Math.round(horizonDays * 100) / 100;        // 1.44 d
+const driftUsd = Math.round(midShown * driftShown * daysShown); // -358
+const call = Math.round((midShown + driftUsd) / 100) * 100;
 
 const k = (n: number) => `$${(n / 1000).toFixed(n % 1000 === 0 ? 0 : 1)}k`;
-const pct = (x: number, dp: number) => `${x < 0 ? "−" : "+"}${Math.abs(x * 100).toFixed(dp)}%`;
-const crashMove = low / prices[0] - 1; // last pre-crash hourly close to the low
-const usd = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(Math.round(n)).toLocaleString("en-US")}`;
+const pct = (x: number, dp: number) => `${x < 0 ? "-" : "+"}${Math.abs(x * 100).toFixed(dp)}%`;
+const crashMove = low / FLOOR_NOV21_DEC2 - 1; // measured from the floor the text names
+const usd = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(Math.round(n)).toLocaleString("en-US")}`;
 if (Math.abs(retest - low) / low > 0.005) throw new Error("no double bottom in snapshot; case text no longer fits data");
 
 const text =
-  `BTC ${usd(call)} at 21:00 WIB (14:00 UTC) 5 Dec 2026. ` +
+  `BTC ${usd(call)} at 14:00 UTC 5 Dec 2026. ` +
   `Dec 3 lost the ${k(FLOOR_NOV21_DEC2)} floor: ${pct(crashMove, 0)} to ${k(low)}, hit twice; bounce capped ${k(bounceHigh)}. ` +
-  `Range mid ${k(mid)} + 90d trend (${pct(dailyDrift, 2)}/day × ${horizonDays.toFixed(1)}d = ${usd(driftUsd)}) → ${usd(call)}. ` +
+  `Range mid ${k(midShown)} + 90d trend (${pct(driftShown, 2)}/day x ${daysShown}d = ${usd(driftUsd)}) -> ${usd(call)}. ` +
   `Funding +${FUNDING_8H_PCT.toFixed(2)}%/8h: no squeeze fuel. ` +
-  `Void if ${k(low)} breaks or ${k(bounceHigh)} is reclaimed.`;
+  `Below ${k(low)} the call flips lower; above ${k(bounceHigh)}, higher.`;
 
 const chars = [...text].length;
 if (chars > 280) throw new Error(`entry is ${chars} chars, over 280`);
