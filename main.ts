@@ -42,41 +42,68 @@ const BINANCE_OI_BTC = { dec4: 119462, dec5: 114279 };
 
 const hours = (a: string, b: string) => (Date.parse(b) - Date.parse(a)) / 3_600_000;
 
-const wickLow = FLUSH_4H.l;
-const lows = M30.map((c) => c[3]);
-const retestLow = Math.min(...lows);
-const retestIdx = lows.indexOf(retestLow);
-const retestAt = M30[retestIdx][0];
-if (retestLow <= wickLow) throw new Error("retest undercut the wick: no higher low, case no longer fits data");
+// The retest is the lowest 30m low among candles closing by RETEST_WINDOW_END; later candles test it.
+const RETEST_WINDOW_END = "2026-12-05T04:00";
 
-// Lows after the retest trend up: the last three average above the first three.
-const after = lows.slice(retestIdx + 1);
+const wickLow = FLUSH_4H.l;
+const inWindow = M30.filter((c) => c[0] <= RETEST_WINDOW_END);
+const later = M30.filter((c) => c[0] > RETEST_WINDOW_END);
+const retestLow = Math.min(...inWindow.map((c) => c[3]));
+const retestAt = inWindow.find((c) => c[3] === retestLow)![0];
+const postHigh = Math.max(...later.map((c) => c[2]));
+const postHighAt = later.find((c) => c[2] === postHigh)![0];
+
+// Regime, from the data rather than assumed:
+//   rebound   retest holds and the last three 30m lows average above the three before them
+//   stall     retest holds but 30m lows are no longer rising
+//   breakdown price has traded below the retest low
 const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-if (avg(after.slice(-3)) <= avg(after.slice(0, 3))) throw new Error("30m lows not rising since the retest");
+const laterLows = later.map((c) => c[3]);
+const sessionLow = Math.min(wickLow, ...laterLows, SPOT);
+const broken = Math.min(...laterLows, SPOT) < retestLow;
+const rising = avg(laterLows.slice(-3)) > avg(laterLows.slice(-6, -3));
+const regime = broken ? "breakdown" : rising ? "rebound" : "stall";
 
 const drop = wickLow / LEG_HIGH - 1;
 const oiChange = BINANCE_OI_BTC.dec5 / BINANCE_OI_BTC.dec4 - 1;
-const retrace382 = wickLow + 0.382 * (LEG_HIGH - wickLow);
+// Upside trigger: the first retracement of the leg (38.2%, 50%, 61.8%, then its high) above spot.
+const retrace382 = [0.382, 0.5, 0.618, 1].map((f) => wickLow + f * (LEG_HIGH - wickLow)).find((p) => p > SPOT) ?? LEG_HIGH;
 
-// Rebound pace since the retest low, assumed to halve into the target; computed from the printed figures.
-const pace = Math.round((SPOT - retestLow) / hours(`${retestAt}:00Z`, SNAPSHOT_UTC)); // $/h
-const horizon = Math.round(hours(SNAPSHOT_UTC, TARGET_UTC) * 10) / 10;              // h
+// Pace from the regime's anchor (the retest low for a rebound, otherwise the 30m close at least
+// 3h before the snapshot, so one sharp candle cannot set it), assumed to halve into the target;
+// computed from the printed, rounded figures.
+const lookback = [...M30].reverse().find((c) => hours(`${c[0]}:00Z`, SNAPSHOT_UTC) >= 3)!;
+const anchor = regime === "rebound" ? { p: retestLow, at: retestAt } : { p: lookback[4], at: lookback[0] };
+const pace = Math.round((SPOT - anchor.p) / hours(`${anchor.at}:00Z`, SNAPSHOT_UTC)); // $/h
+const horizon = Math.round(hours(SNAPSHOT_UTC, TARGET_UTC) * 10) / 10;                // h
 const move = Math.round((pace / 2) * horizon);
 const call = Math.round((SPOT + move) / 100) * 100;
 
 const k = (n: number) => `$${(n / 1000).toFixed(1)}k`;
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
 const pct = (x: number, dp: number) => `${x < 0 ? "-" : "+"}${Math.abs(x * 100).toFixed(dp)}%`;
+const signed = (n: number) => `${n < 0 ? "-" : "+"}$${Math.abs(n)}`;
+
+const setup = {
+  rebound: `Wick to ${k(wickLow)} (${pct(drop, 0)}), retest held ${k(retestLow)}, 30m lows rising since.`,
+  stall: `Bounce off the ${k(wickLow)} wick stalled at ${k(postHigh)}; 30m lows slipping.`,
+  breakdown: `Wick to ${k(wickLow)} (${pct(drop, 0)}); ${k(retestLow)} retest low broke.`,
+}[regime];
+const paceName = { rebound: "rebound", stall: "fade", breakdown: "slide" }[regime];
+const risk = {
+  rebound: `Below ${k(retestLow)} it flips lower; above ${k(retrace382)}, higher.`,
+  stall: `Below ${k(retestLow)} it flips lower; above ${k(postHigh)}, higher.`,
+  breakdown: `Above ${k(retestLow)} it flips higher; below ${k(sessionLow)}, lower.`,
+}[regime];
 
 const text =
-  `BTC ${usd(call)} at 14:00 UTC 5 Dec 2026. ` +
-  `Wick to ${k(wickLow)} (${pct(drop, 0)}), retest held ${k(retestLow)}, 30m lows rising since. ` +
-  `Funding ${FUNDING_8H_PCT.toFixed(3)}%, Binance OI ${pct(oiChange, 0)}: leverage cleared. ` +
-  `${usd(SPOT)} + half the rebound pace ($${pace}/h /2 x ${horizon}h = +$${move}) -> ${usd(call)}. ` +
-  `Below ${k(retestLow)} it flips lower; above ${k(retrace382)}, higher.`;
+  `BTC ${usd(call)} at 14:00 UTC 5 Dec 2026. ${setup} ` +
+  `Funding flat, Binance OI ${pct(oiChange, 0)} in BTC: less leverage. ` +
+  `${usd(SPOT)} + half the ${paceName} pace (${signed(pace)}/h /2 x ${horizon}h = ${signed(move)}) -> ${usd(call)}. ` +
+  risk;
 
 const chars = [...text].length;
-if (chars > 280) throw new Error(`entry is ${chars} chars, over 280`);
+if (chars > 280) throw new Error(`entry is ${chars} chars, over 280: ${text}`);
 
 const outDir = process.env.OUTPUT_DIR ?? "/output"; // override only for local runs
 mkdirSync(outDir, { recursive: true });
