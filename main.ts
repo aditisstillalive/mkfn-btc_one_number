@@ -2,21 +2,22 @@
 // from a market snapshot embedded below, and writes the ≤280-char case to /output/entry.txt.
 //
 // DATA SOURCE (fetched at build time; the grading sandbox has no network):
-//   CoinGecko public API v3, fetched 2026-12-05T08:22:03Z (derivatives at 08:24:26Z)
-//   - /simple/price?ids=bitcoin                     spot 44,981 USD, 24h -10.88%
+//   CoinGecko public API v3, fetched 2026-12-05T12:30:00Z (derivatives at 12:30:34Z);
+//   30m candles through 08:00 came from the 08:22:03Z fetch, later ones from the 12:30 fetch.
+//   - /simple/price?ids=bitcoin                     spot 42,194 USD, 24h -19.20%
 //   - /coins/bitcoin/ohlc?days=7                     4h candles (timestamps are candle close)
 //   - /coins/bitcoin/ohlc?days=1                     30m candles (timestamps are candle close)
 //   - /coins/bitcoin/market_chart?days=7             hourly closes (leg high)
 //   - /derivatives                                   BTC perps: funding, open interest (32 venues, OI > $100M)
-//   Previous snapshot (2026-12-04T03:27:14Z) kept for the open-interest comparison.
+//   Binance open interest also kept from 2026-12-04T03:27:14Z and 2026-12-05T08:24:26Z for comparison.
 //
 // This is an analytical forecast written for a forecasting contest. It is not financial advice.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 
-const SNAPSHOT_UTC = "2026-12-05T08:22:03Z";
+const SNAPSHOT_UTC = "2026-12-05T12:30:00Z";
 const TARGET_UTC = "2026-12-05T14:00:00Z";
-const SPOT = 44981;
+const SPOT = 42194;
 
 // Top of the leg that broke down: hourly close 2026-12-04T13:00.
 const LEG_HIGH = 51929;
@@ -34,11 +35,15 @@ const M30: Array<[string, number, number, number, number]> = [
   ["2026-12-05T05:30", 44511, 45146, 44489, 45119], ["2026-12-05T06:00", 45036, 45036, 44223, 44246],
   ["2026-12-05T06:30", 44245, 44929, 44217, 44756], ["2026-12-05T07:00", 44761, 45080, 44544, 44913],
   ["2026-12-05T07:30", 44912, 45041, 44795, 45010], ["2026-12-05T08:00", 45059, 45194, 44714, 44816],
+  ["2026-12-05T08:30", 44805, 44981, 44633, 44935], ["2026-12-05T09:00", 44988, 45275, 44954, 45131],
+  ["2026-12-05T09:30", 45130, 45133, 44403, 44545], ["2026-12-05T10:00", 44547, 44606, 44283, 44319],
+  ["2026-12-05T10:30", 44334, 44831, 43938, 43938], ["2026-12-05T11:00", 43859, 44734, 42258, 43995],
+  ["2026-12-05T11:30", 44036, 44210, 43675, 43923], ["2026-12-05T12:00", 43922, 44186, 43054, 43390],
 ];
 
 // Perps: OI-weighted funding (% per 8h), and Binance BTCUSDT open interest in BTC, Dec 4 vs Dec 5.
-const FUNDING_8H_PCT = -0.0009;
-const BINANCE_OI_BTC = { dec4: 119462, dec5: 114279 };
+const FUNDING_8H_PCT = 0.0002;
+const BINANCE_OI_BTC = { dec4: 119462, morning: 114279, now: 115459 }; // 12-04 03:27, 12-05 08:24, 12-05 12:30
 
 const hours = (a: string, b: string) => (Date.parse(b) - Date.parse(a)) / 3_600_000;
 
@@ -59,13 +64,15 @@ const postHighAt = later.find((c) => c[2] === postHigh)![0];
 //   breakdown price has traded below the retest low
 const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const laterLows = later.map((c) => c[3]);
-const sessionLow = Math.min(wickLow, ...laterLows, SPOT);
 const broken = Math.min(...laterLows, SPOT) < retestLow;
 const rising = avg(laterLows.slice(-3)) > avg(laterLows.slice(-6, -3));
 const regime = broken ? "breakdown" : rising ? "rebound" : "stall";
 
 const drop = wickLow / LEG_HIGH - 1;
-const oiChange = BINANCE_OI_BTC.dec5 / BINANCE_OI_BTC.dec4 - 1;
+const oiChange = BINANCE_OI_BTC.now / BINANCE_OI_BTC.dec4 - 1;       // since Dec 4: leverage out
+const oiToday = BINANCE_OI_BTC.now / BINANCE_OI_BTC.morning - 1;     // since this morning
+// The deepest support lost: the overnight wick if spot is under it, else the retest low.
+const lostLevel = SPOT < wickLow ? wickLow : retestLow;
 // Upside trigger: the first retracement of the leg (38.2%, 50%, 61.8%, then its high) above spot.
 const retrace382 = [0.382, 0.5, 0.618, 1].map((f) => wickLow + f * (LEG_HIGH - wickLow)).find((p) => p > SPOT) ?? LEG_HIGH;
 
@@ -84,21 +91,29 @@ const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
 const pct = (x: number, dp: number) => `${x < 0 ? "-" : "+"}${Math.abs(x * 100).toFixed(dp)}%`;
 const signed = (n: number) => `${n < 0 ? "-" : "+"}$${Math.abs(n)}`;
 
+// In a breakdown with OI rising, positions are being added into the drop rather than closed.
+const oiLine =
+  regime === "breakdown" && oiToday > 0
+    ? `Funding flat; Binance OI ${pct(oiToday, 0)} since 08:24 into the drop: new shorts.`
+    : `Funding flat, Binance OI ${pct(oiChange, 0)} in BTC: less leverage.`;
+
 const setup = {
   rebound: `Wick to ${k(wickLow)} (${pct(drop, 0)}), retest held ${k(retestLow)}, 30m lows rising since.`,
   stall: `Bounce off the ${k(wickLow)} wick stalled at ${k(postHigh)}; 30m lows slipping.`,
-  breakdown: `Wick to ${k(wickLow)} (${pct(drop, 0)}); ${k(retestLow)} retest low broke.`,
+  breakdown: SPOT < wickLow
+    ? `Lost the ${k(retestLow)} retest and the ${k(wickLow)} flush low (${pct(SPOT / LEG_HIGH - 1, 0)} from ${k(LEG_HIGH)}).`
+    : `Wick to ${k(wickLow)} (${pct(drop, 0)}); ${k(retestLow)} retest low broke.`,
 }[regime];
 const paceName = { rebound: "rebound", stall: "fade", breakdown: "slide" }[regime];
 const risk = {
   rebound: `Below ${k(retestLow)} it flips lower; above ${k(retrace382)}, higher.`,
   stall: `Below ${k(retestLow)} it flips lower; above ${k(postHigh)}, higher.`,
-  breakdown: `Above ${k(retestLow)} it flips higher; below ${k(sessionLow)}, lower.`,
+  breakdown: `A reclaim of ${k(lostLevel)} flips it higher.`,
 }[regime];
 
 const text =
   `BTC ${usd(call)} at 14:00 UTC 5 Dec 2026. ${setup} ` +
-  `Funding flat, Binance OI ${pct(oiChange, 0)} in BTC: less leverage. ` +
+  `${oiLine} ` +
   `${usd(SPOT)} + half the ${paceName} pace (${signed(pace)}/h /2 x ${horizon}h = ${signed(move)}) -> ${usd(call)}. ` +
   risk;
 
